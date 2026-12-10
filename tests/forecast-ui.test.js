@@ -66,7 +66,7 @@ test("resolveForecastRiskMeta maps risk levels to accessible labels and icons", 
 test("formatForecastRange formats point forecast and confidence bounds safely", () => {
     assert.equal(
         formatForecastRange({ predicted: 79.4, lower: 73.2, upper: 85.6, unit: "/100" }, 1),
-        "79.4 /100 (73.2 – 85.6)"
+        "79.4 /100 (73.2 â€“ 85.6)"
     );
     assert.equal(
         formatForecastRange({ predicted: null, lower: null, upper: null, unit: "/100" }, 1),
@@ -200,7 +200,7 @@ test("renderForecastSection displays Insufficient Data for sparse-history fallba
                     hours_ahead: 1,
                     degradation_risk: { level: "Insufficient Data", score: null },
                     metrics: {
-                        connectivity_score: { predicted: 80.0, lower: 72.0, upper: 88.0, unit: "/100" }
+                        connectivity_score: { predicted: 80.0, lower: null, upper: null, uncertainty_status: "insufficient_calibration_history", unit: "/100" }
                     }
                 },
                 {
@@ -208,7 +208,7 @@ test("renderForecastSection displays Insufficient Data for sparse-history fallba
                     hours_ahead: 6,
                     degradation_risk: { level: "Insufficient Data", score: null },
                     metrics: {
-                        connectivity_score: { predicted: 80.0, lower: 68.0, upper: 92.0, unit: "/100" }
+                        connectivity_score: { predicted: 80.0, lower: null, upper: null, uncertainty_status: "insufficient_calibration_history", unit: "/100" }
                     }
                 }
             ]

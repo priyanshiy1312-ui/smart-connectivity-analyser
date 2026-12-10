@@ -5026,10 +5026,10 @@ function renderForecastSection(payload, unavailableMessage = null) {
                 "Not enough historical measurements yet. Run a connectivity test to start forecasting.";
         } else if (isFallback) {
             statusEl.textContent =
-                `Sparse-history fallback active (${totalRecords} saved measurement${totalRecords === 1 ? "" : "s"}). Confidence ranges narrow as more tests accumulate.`;
+                `Sparse-history fallback active (${totalRecords} saved measurement${totalRecords === 1 ? "" : "s"}). Point forecasts remain available, but uncertainty intervals require sufficient chronological calibration history.`;
         } else {
             statusEl.textContent =
-                `Forecast computed from ${totalRecords} measurements across ${summary.window_count || 0} rolling time windows.`;
+                `Forecast computed from ${totalRecords} measurements across ${summary.window_count || 0} rolling time windows. Uncertainty intervals are shown only when sufficient horizon-specific calibration history is available.`;
         }
     }
 
@@ -5073,10 +5073,15 @@ function renderForecastSection(payload, unavailableMessage = null) {
 
             const rangeEl = document.createElement("p");
             rangeEl.className = "forecast-horizon-range";
+            const hasScoreBounds =
+                safeNumber(scoreMetric?.lower) !== null &&
+                safeNumber(scoreMetric?.upper) !== null;
             rangeEl.textContent =
-                predScore !== null
-                    ? `Range: ${formatForecastRange(scoreMetric, 1)}`
-                    : "Collect more measurements to project score range";
+                predScore === null
+                    ? "Point forecast unavailable"
+                    : hasScoreBounds
+                        ? `Calibrated uncertainty range: ${formatForecastRange(scoreMetric, 1)}`
+                        : "Uncertainty range unavailable: insufficient calibration history";
 
             const list = document.createElement("dl");
             list.className = "forecast-horizon-metrics";

@@ -1,3 +1,4 @@
+import math
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -103,7 +104,7 @@ def test_forecast_empty_database_uses_safe_sparse_fallback(client):
             assert h["metrics"][field]["trend"] == "unavailable"
 
 
-def test_forecast_single_record_sparse_fallback_bounds(client):
+def test_forecast_single_record_sparse_fallback_has_no_uncertainty(client):
     _insert_record(
         "2026-11-26T10:00:00+00:00",
         download_mbps=60.0,
@@ -122,23 +123,20 @@ def test_forecast_single_record_sparse_fallback_bounds(client):
     assert body["history_summary"]["fallback_used"] is True
     assert body["history_summary"]["sufficient_history"] is False
     assert body["history_summary"]["method"] == "sparse_fallback"
-    assert body["degradation_risk"]["level"] == "Insufficient Data"
-    assert body["degradation_risk"]["score"] is None
 
-    widths = []
-    for h in body["horizons"]:
-        assert h["degradation_risk"]["level"] == "Insufficient Data"
-        assert h["degradation_risk"]["score"] is None
-        conn = h["metrics"]["connectivity_score"]
-        assert 0.0 <= conn["lower"] <= conn["predicted"] <= conn["upper"] <= 100.0
-        widths.append(conn["upper"] - conn["lower"])
-        for field in ("download_mbps", "upload_mbps", "ping_ms", "jitter_ms"):
-            m = h["metrics"][field]
-            assert 0.0 <= m["lower"] <= m["predicted"] <= m["upper"]
-        loss = h["metrics"]["packet_loss"]
-        assert 0.0 <= loss["lower"] <= loss["predicted"] <= loss["upper"] <= 100.0
+    for horizon in body["horizons"]:
+        assert horizon["degradation_risk"]["level"] == "Insufficient Data"
+        assert horizon["uncertainty"]["method"] == (
+            "chronological_rolling_origin_absolute_residuals"
+        )
+        for field in FORECAST_METRICS:
+            metric = horizon["metrics"][field]
+            assert metric["lower"] is None
+            assert metric["upper"] is None
+            assert metric["uncertainty_status"] == (
+                "insufficient_calibration_history"
+            )
 
-    assert widths[0] <= widths[1] <= widths[2]
 
 
 def test_forecast_rolling_trend_and_confidence_bounds(client):
@@ -165,10 +163,52 @@ def test_forecast_rolling_trend_and_confidence_bounds(client):
         for field, spec in FORECAST_METRICS.items():
             m = h["metrics"][field]
             assert m["predicted"] is not None
-            assert m["lower"] <= m["predicted"] <= m["upper"]
-            assert m["lower"] >= spec["min"]
-            if spec["max"] is not None:
-                assert m["upper"] <= spec["max"]
+            assert m["lower"] is None
+            assert m["upper"] is None
+            assert m["uncertainty_status"] == (
+                "insufficient_calibration_history"
+            )
+
+
+
+def test_forecast_chronological_calibration_produces_finite_ordered_bounds(client):
+    _seed_series(
+        scores=[80, 82, 81, 84, 83, 86, 85, 88, 87, 90, 89],
+        downloads=[40, 42, 41, 44, 43, 46, 45, 48, 47, 50, 49],
+        pings=[35, 34, 36, 33, 34, 31, 32, 29, 30, 27, 28],
+        losses=[0.5, 0.4, 0.5, 0.3, 0.4, 0.2, 0.3, 0.1, 0.2, 0.1, 0.1],
+    )
+
+    response = client.get("/api/predict/forecast?horizons=1h,6h,24h")
+    assert response.status_code == 200
+
+    horizons = {entry["horizon"]: entry for entry in response.json()["horizons"]}
+    one_hour = horizons["1h"]
+    six_hours = horizons["6h"]
+    twenty_four_hours = horizons["24h"]
+
+    for field, spec in FORECAST_METRICS.items():
+        metric = one_hour["metrics"][field]
+        assert metric["predicted"] is not None
+        assert metric["uncertainty_status"] == "calibrated"
+        assert metric["calibration_sample_count"] >= 5
+        assert metric["lower"] is not None
+        assert metric["upper"] is not None
+        assert math.isfinite(metric["lower"])
+        assert math.isfinite(metric["upper"])
+        assert spec["min"] <= metric["lower"] <= metric["predicted"]
+        assert metric["predicted"] <= metric["upper"]
+        if spec["max"] is not None:
+            assert metric["upper"] <= spec["max"]
+
+        # Longer horizons cannot borrow shorter-horizon calibration errors.
+        for horizon in (six_hours, twenty_four_hours):
+            longer_metric = horizon["metrics"][field]
+            assert longer_metric["lower"] is None
+            assert longer_metric["upper"] is None
+            assert longer_metric["uncertainty_status"] == (
+                "insufficient_calibration_history"
+            )
 
 
 def test_forecast_risk_classification_moderate_and_high():

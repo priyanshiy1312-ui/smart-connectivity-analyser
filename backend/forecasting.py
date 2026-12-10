@@ -15,6 +15,8 @@ MIN_RECORDS_FOR_TREND = 3
 MIN_WINDOWS_FOR_TREND = 2
 TREND_DAMPING = 0.85
 CONFIDENCE_Z = 1.645
+MIN_CALIBRATION_RESIDUALS = 5
+UNCERTAINTY_COVERAGE = 0.90
 HORIZON_PATTERN = re.compile(r"^\s*(\d+)\s*h\s*$", re.IGNORECASE)
 
 FORECAST_METRICS: dict[str, dict[str, Any]] = {
@@ -305,24 +307,11 @@ def _forecast_metric(
     if use_fallback or len(points) < MIN_WINDOWS_FOR_TREND:
         baseline = sum(v for _, v in points) / len(points)
         predicted = _clamp(latest_val, spec)
-        sample_std = (
-            statistics.stdev([v for _, v in points]) if len(points) >= 2 else 0.0
-        )
-        half_width = max(
-            sample_std,
-            spec["floor_std"],
-            abs(predicted) * 0.12,
-        ) * math.sqrt(1.0 + hours_ahead / 6.0)
-        lower = _clamp(predicted - half_width, spec)
-        upper = _clamp(predicted + half_width, spec)
-        if lower > predicted:
-            lower = predicted
-        if upper < predicted:
-            upper = predicted
         return {
             "predicted": round(predicted, 2),
-            "lower": round(lower, 2),
-            "upper": round(upper, 2),
+            "lower": None,
+            "upper": None,
+            "uncertainty_status": "insufficient_calibration_history",
             "baseline": round(baseline, 2),
             "unit": spec["unit"],
             "trend": "stable" if len(points) >= 2 else "insufficient_data",
@@ -332,23 +321,120 @@ def _forecast_metric(
     damped_steps = (1.0 - TREND_DAMPING ** hours_ahead) / (1.0 - TREND_DAMPING)
     predicted = _clamp(level + slope * damped_steps, spec)
 
-    sigma = max(res_std, spec["floor_std"])
-    half_width = CONFIDENCE_Z * sigma * math.sqrt(1.0 + 0.35 * hours_ahead)
-    lower = _clamp(predicted - half_width, spec)
-    upper = _clamp(predicted + half_width, spec)
-    if lower > predicted:
-        lower = predicted
-    if upper < predicted:
-        upper = predicted
-
     return {
         "predicted": round(predicted, 2),
-        "lower": round(lower, 2),
-        "upper": round(upper, 2),
+        "lower": None,
+        "upper": None,
+        "uncertainty_status": "insufficient_calibration_history",
         "baseline": round(level, 2),
         "unit": spec["unit"],
         "trend": _trend_direction(predicted, level, spec),
     }
+
+
+
+def _chronological_calibration_errors(
+    windows: list[dict[str, Any]],
+    field: str,
+    hours_ahead: int,
+) -> list[float]:
+    """Collect horizon-matched rolling-origin errors without temporal leakage."""
+    errors: list[float] = []
+
+    for origin_index in range(MIN_WINDOWS_FOR_TREND, len(windows) - 1):
+        prefix = windows[:origin_index]
+        origin_time = prefix[-1]["timestamp"]
+        target_time = origin_time + timedelta(hours=hours_ahead)
+
+        target = next(
+            (
+                entry for entry in windows[origin_index:]
+                if entry["timestamp"] >= target_time
+                and entry["metrics"][field] is not None
+            ),
+            None,
+        )
+        if target is None:
+            continue
+
+        series = [
+            (entry["timestamp"], entry["metrics"][field])
+            for entry in prefix
+            if entry["metrics"][field] is not None
+        ]
+        if len(series) < MIN_WINDOWS_FOR_TREND:
+            continue
+
+        origin = series[0][0]
+        points = [
+            ((timestamp - origin).total_seconds() / 3600.0, value)
+            for timestamp, value in series
+        ]
+        elapsed = (
+            target["timestamp"] - origin_time
+        ).total_seconds() / 3600.0
+
+        level, slope, _ = _weighted_slope_and_residuals(points)
+        damped_steps = (
+            1.0 - TREND_DAMPING ** elapsed
+        ) / (1.0 - TREND_DAMPING)
+        prediction = level + slope * damped_steps
+        errors.append(abs(target["metrics"][field] - prediction))
+
+    return errors
+
+
+def _apply_calibrated_uncertainty(
+    metrics: dict[str, dict[str, Any]],
+    windows: list[dict[str, Any]],
+    hours_ahead: int,
+) -> dict[str, Any]:
+    """Apply finite-sample conformal residual bounds per metric."""
+    summary: dict[str, Any] = {
+        "method": "chronological_rolling_origin_absolute_residuals",
+        "coverage": UNCERTAINTY_COVERAGE,
+        "minimum_calibration_samples": MIN_CALIBRATION_RESIDUALS,
+        "hours_ahead": hours_ahead,
+        "metrics": {},
+    }
+
+    for field, spec in FORECAST_METRICS.items():
+        errors = _chronological_calibration_errors(windows, field, hours_ahead)
+        count = len(errors)
+        calibrated = count >= MIN_CALIBRATION_RESIDUALS
+        summary["metrics"][field] = {
+            "status": "calibrated" if calibrated else "insufficient_history",
+            "sample_count": count,
+        }
+
+        entry = metrics[field]
+        entry["uncertainty_status"] = (
+            "calibrated" if calibrated else "insufficient_calibration_history"
+        )
+        entry["calibration_sample_count"] = count
+
+        if not calibrated or entry["predicted"] is None:
+            entry["lower"] = None
+            entry["upper"] = None
+            continue
+
+        ordered = sorted(errors)
+        rank = min(
+            count,
+            math.ceil((count + 1) * UNCERTAINTY_COVERAGE),
+        )
+        radius = ordered[rank - 1]
+        predicted = entry["predicted"]
+        lower = _clamp(predicted - radius, spec)
+        upper = _clamp(predicted + radius, spec)
+
+        # Rounding and metric limits must never exclude the point estimate.
+        lower = min(lower, predicted)
+        upper = max(upper, predicted)
+        entry["lower"] = round(lower, 2)
+        entry["upper"] = round(upper, 2)
+
+    return summary
 
 
 def _score_degradation_risk(
@@ -515,6 +601,15 @@ def generate_connectivity_forecast(
                     generated_at + timedelta(hours=hours)
                 ).isoformat(),
                 "degradation_risk": {"score": None, "level": "Insufficient Data"},
+                "uncertainty": {
+                    "method": "chronological_rolling_origin_absolute_residuals",
+                    "coverage": UNCERTAINTY_COVERAGE,
+                    "minimum_calibration_samples": MIN_CALIBRATION_RESIDUALS,
+                    "metrics": {
+                        field: {"status": "insufficient_history", "sample_count": 0}
+                        for field in FORECAST_METRICS
+                    },
+                },
                 "metrics": empty_metrics,
             }
             for label, hours in selected_horizons
@@ -551,6 +646,7 @@ def generate_connectivity_forecast(
             field: _forecast_metric(windows, hours, spec, field, fallback_used)
             for field, spec in FORECAST_METRICS.items()
         }
+        uncertainty = _apply_calibrated_uncertainty(metrics, windows, hours)
         risk_score, risk_level, reasons = _score_degradation_risk(
             label, metrics, fallback_used
         )
@@ -572,6 +668,7 @@ def generate_connectivity_forecast(
                     "score": risk_score,
                     "level": risk_level,
                 },
+                "uncertainty": uncertainty,
                 "metrics": metrics,
             }
         )
