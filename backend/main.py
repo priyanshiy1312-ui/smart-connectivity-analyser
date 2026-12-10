@@ -2401,6 +2401,95 @@ def ai_prediction():
         )
 
 # ============================================================
+# EXPERIMENTAL PREDICTION EVALUATION HEALTH
+# ============================================================
+
+@app.get("/api/ai/evaluation-health")
+def ai_evaluation_health():
+    """Return experimental chronological model evaluation health.
+
+    This endpoint does not refresh or modify the deployed predictor.
+    Only complete, valid records inside the configured retention window
+    are used. Every evaluation target occurs after its training targets.
+    """
+    import numpy as np
+    from backend.model_config import is_valid_measurement_row
+    from backend.model_evaluation_health import evaluate_prediction_health
+
+    feature_columns = (
+        "download_mbps",
+        "upload_mbps",
+        "ping_ms",
+        "jitter_ms",
+        "packet_loss",
+        "connectivity_score",
+    )
+
+    try:
+        cutoff = get_retention_cutoff()
+        connection = get_connection()
+
+        try:
+            query = (
+                "SELECT id, timestamp, "
+                + ", ".join(feature_columns)
+                + " FROM network_tests"
+            )
+            parameters = ()
+
+            if cutoff is not None:
+                query += (
+                    " WHERE canonical_utc(timestamp) IS NOT NULL"
+                    " AND canonical_utc(timestamp) >= ?"
+                )
+                parameters = (cutoff,)
+
+            query += " ORDER BY canonical_utc(timestamp), id"
+            rows = connection.execute(query, parameters).fetchall()
+        finally:
+            connection.close()
+
+        complete_values = []
+        complete_timestamps = []
+
+        for row in rows:
+            timestamp = to_canonical_utc(row["timestamp"])
+            if timestamp is None:
+                continue
+
+            raw_values = [row[column] for column in feature_columns]
+            if any(value is None for value in raw_values):
+                continue
+
+            try:
+                values = [float(value) for value in raw_values]
+            except (TypeError, ValueError, OverflowError):
+                continue
+
+            if not is_valid_measurement_row(values):
+                continue
+
+            complete_values.append(values)
+            complete_timestamps.append(timestamp)
+
+        data = np.asarray(complete_values, dtype=float).reshape(
+            -1, len(feature_columns)
+        )
+
+        return evaluate_prediction_health(
+            data,
+            timestamps=complete_timestamps,
+        )
+
+    except sqlite3.Error:
+        logger.exception("Could not load records for evaluation health")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not load prediction evaluation records.",
+        )
+
+
+# ============================================================
 # AI ANOMALY
 # ============================================================
 

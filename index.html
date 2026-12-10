@@ -921,6 +921,31 @@
     </div>
 
   </section>
+  <!-- EXPERIMENTAL PREDICTION MODEL EVALUATION HEALTH -->
+  <section class="ai-card glass-card p-5 space-y-3"
+           aria-labelledby="evaluationHealthHeading">
+    <div class="flex items-center gap-3">
+      <div class="w-11 h-11 shrink-0 rounded-2xl bg-indigo-100 flex items-center justify-center text-indigo-700 text-xl">
+        <i class="fa-solid fa-chart-line" aria-hidden="true"></i>
+      </div>
+      <div>
+        <h2 id="evaluationHealthHeading" class="font-bold">Prediction Model Evaluation Health</h2>
+        <p class="text-xs text-slate-500">Experimental chronological performance monitoring</p>
+      </div>
+    </div>
+    <p id="evaluationHealthStatus" class="text-sm text-slate-700"
+       role="status" aria-live="polite">
+      Waiting for evaluation results.
+    </p>
+    <p id="evaluationHealthMetrics" class="text-xs text-slate-600"></p>
+    <p id="evaluationHealthRange" class="text-xs text-slate-500"></p>
+    <p class="text-xs text-slate-500">
+      Uses expanding chronological evaluation windows. Warnings require sufficient
+      samples and occur when model RMSE exceeds persistence RMSE by more than 10%.
+      Experimental results do not determine production model readiness.
+    </p>
+  </section>
+
   <!-- CONNECTIVITY FORECAST -->
   <section id="forecastSection" class="forecast-card glass-card p-5 md:p-6 space-y-4" aria-labelledby="forecastHeading">
 

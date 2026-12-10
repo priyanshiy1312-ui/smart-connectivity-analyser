@@ -311,6 +311,7 @@ async function initializeApplication() {
     updateApplicationReadiness();
     updateAIAnalysis();
     void loadAIStatus();
+    void loadPredictionEvaluationHealth();
     updateAISectionsFromBackend();
     loadConnectivityForecast();
     updateNetworkRecommendation();
@@ -4602,6 +4603,78 @@ function renderAIAnomalyStatus(status) {
     setText("anomalyCalibrationStatus", parts.length
         ? parts.join(" · ")
         : "Calibration details are not available yet.");
+}
+
+async function loadPredictionEvaluationHealth() {
+    const statusElement = $("evaluationHealthStatus");
+    if (!statusElement) return;
+
+    statusElement.textContent = "Evaluating recent chronological records?";
+
+    try {
+        const response = await fetch(
+            `${API_BASE}/ai/evaluation-health`,
+            { cache: "no-store" }
+        );
+        const payload = await response.json().catch(() => null);
+
+        if (!response.ok || !payload) {
+            throw new Error(
+                payload?.detail || "Could not load evaluation health."
+            );
+        }
+
+        const count = Number(payload.complete_records || 0);
+
+        if (payload.status === "insufficient_data") {
+            statusElement.textContent =
+                `Insufficient data: ${payload.message || "More complete records are required."} ` +
+                `(${count}/${payload.minimum_complete_records} complete records).`;
+
+            setText("evaluationHealthMetrics", "");
+            setText("evaluationHealthRange", "");
+            return;
+        }
+
+        const metrics = payload.metrics || {};
+        const model = metrics.model || {};
+        const baseline = metrics.previous_value || {};
+        const ratio = safeNumber(metrics.rmse_ratio);
+
+        const labels = {
+            healthy: "Healthy ? model performance is within the experimental threshold.",
+            warning: "Warning ? model performance has degraded against persistence.",
+        };
+
+        statusElement.textContent =
+            labels[payload.status] || `Evaluation status: ${payload.status}`;
+
+        const ratioText = ratio === null
+            ? "Unavailable"
+            : `${ratio.toFixed(3)}?`;
+
+        setText(
+            "evaluationHealthMetrics",
+            `Samples: ${payload.evaluation_samples} ? ` +
+            `Model MAE: ${Number(model.mae).toFixed(2)} ? ` +
+            `Model RMSE: ${Number(model.rmse).toFixed(2)} ? ` +
+            `Persistence RMSE: ${Number(baseline.rmse).toFixed(2)} ? ` +
+            `RMSE ratio: ${ratioText}`
+        );
+
+        const range = payload.evaluation_time_range;
+        setText(
+            "evaluationHealthRange",
+            range
+                ? `Evaluation period: ${range.start} to ${range.end}`
+                : "Evaluation time range unavailable."
+        );
+    } catch (error) {
+        statusElement.textContent =
+            error.message || "Evaluation health is currently unavailable.";
+        setText("evaluationHealthMetrics", "");
+        setText("evaluationHealthRange", "");
+    }
 }
 
 async function loadAIStatus() {
