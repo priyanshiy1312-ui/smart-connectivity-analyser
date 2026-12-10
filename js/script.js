@@ -294,6 +294,7 @@ async function initializeApplication() {
     setupButtons();
     await loadAlertThresholds();
     await loadDiagnosticProfiles();
+    await loadScheduledDiagnostics();
     await loadNetworkInterfaces();
     setupNetworkListeners();
     detectNetworkType();
@@ -334,6 +335,9 @@ function closeExportDropdown(button) {
 
 function setupButtons() {
     $("startTest")?.addEventListener("click", startNetworkTest);
+    $("saveScheduledDiagnostics")?.addEventListener("click", () => {
+        void saveScheduledDiagnostics();
+    });
     $("recalibrateAnomalyThreshold")?.addEventListener("click", () => {
         void recalibrateAnomalyThreshold();
     });
@@ -3141,6 +3145,109 @@ async function readApiError(response) {
         if (detail?.error) return detail.error;
     } catch (_) { /* fall through */ }
     return `Request failed (${response.status}).`;
+}
+
+
+function formatScheduledRunTime(value) {
+    if (!value) return "No upcoming run scheduled.";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "Next run time unavailable.";
+    return `Next scheduled run: ${date.toLocaleString()}`;
+}
+
+function renderScheduledDiagnostics(data) {
+    const enabled = $("scheduledDiagnosticsEnabled");
+    const interval = $("scheduledInterval");
+    const profile = $("scheduledProfile");
+
+    if (enabled) enabled.checked = Boolean(data.enabled);
+    if (interval) interval.value = String(data.interval_minutes || 15);
+
+    if (profile) {
+        const availableProfiles = diagnosticProfiles.length
+            ? diagnosticProfiles
+            : [{ id: "quick", label: "Quick Check" }];
+
+        profile.replaceChildren();
+        availableProfiles.forEach((item) => {
+            const option = document.createElement("option");
+            option.value = item.id;
+            option.textContent = item.label || item.id;
+            profile.appendChild(option);
+        });
+        profile.value = data.profile || "quick";
+    }
+
+    const status = data.enabled
+        ? `Automatic diagnostics enabled (${data.interval_minutes}-minute interval).`
+        : "Automatic diagnostics are disabled.";
+
+    const lastRun = data.last_run_at
+        ? ` Last run: ${new Date(data.last_run_at).toLocaleString()}.`
+        : "";
+
+    const lastStatus = data.last_status
+        ? ` Last result: ${data.last_status}.`
+        : "";
+
+    const error = data.last_error ? ` Error: ${data.last_error}` : "";
+
+    setText("scheduledDiagnosticsStatus", status + lastRun + lastStatus + error);
+    setText("scheduledNextRun", formatScheduledRunTime(data.next_run_at));
+}
+
+async function loadScheduledDiagnostics() {
+    try {
+        const response = await fetch(`${API_BASE}/scheduled-diagnostics`, {
+            cache: "no-store"
+        });
+        if (!response.ok) throw new Error(`Request failed (${response.status})`);
+        const data = await response.json();
+        renderScheduledDiagnostics(data);
+        return data;
+    } catch (error) {
+        setText(
+            "scheduledDiagnosticsStatus",
+            `Scheduled diagnostics unavailable: ${error.message}`
+        );
+        setText("scheduledNextRun", "");
+        return null;
+    }
+}
+
+async function saveScheduledDiagnostics() {
+    const button = $("saveScheduledDiagnostics");
+    if (button) button.disabled = true;
+
+    try {
+        const payload = {
+            enabled: Boolean($("scheduledDiagnosticsEnabled")?.checked),
+            interval_minutes: Number($("scheduledInterval")?.value || 15),
+            profile: $("scheduledProfile")?.value || "quick"
+        };
+
+        const response = await fetch(`${API_BASE}/scheduled-diagnostics`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+        });
+
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            const detail = typeof data.detail === "string"
+                ? data.detail
+                : "Could not save scheduled diagnostics.";
+            throw new Error(detail);
+        }
+
+        renderScheduledDiagnostics(data);
+        setText("scheduledDiagnosticsStatus", "Schedule saved successfully. " +
+            (data.enabled ? "Automatic diagnostics enabled." : "Automatic diagnostics disabled."));
+    } catch (error) {
+        setText("scheduledDiagnosticsStatus", error.message || "Could not save schedule.");
+    } finally {
+        if (button) button.disabled = false;
+    }
 }
 
 async function loadDiagnosticProfiles(fetchProfiles = fetch) {

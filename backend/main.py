@@ -2652,6 +2652,288 @@ def delete_network_history():
 
 
 
+
+# ============================================================
+# SCHEDULED DIAGNOSTICS - ISSUE #170
+# ============================================================
+
+from pydantic import field_validator
+from threading import Lock
+
+SCHEDULED_INTERVALS = {5, 15, 30, 60}
+SCHEDULED_DIAGNOSTIC_TIMEOUT = 90
+_scheduled_task = None
+_scheduled_stop = None
+_scheduled_run_lock = asyncio.Lock()
+
+
+class ScheduledDiagnosticRequest(BaseModel):
+    enabled: bool
+    interval_minutes: int = Field(ge=1, le=1440)
+    profile: str = "quick"
+
+    @field_validator("interval_minutes")
+    @classmethod
+    def validate_interval(cls, value):
+        if value not in SCHEDULED_INTERVALS:
+            raise ValueError(
+                "interval_minutes must be one of 5, 15, 30, or 60"
+            )
+        return value
+
+    @field_validator("profile")
+    @classmethod
+    def validate_profile(cls, value):
+        try:
+            get_profile(value)
+        except UnknownProfileError as error:
+            raise ValueError("Unsupported diagnostic profile") from error
+        return value
+
+
+def ensure_scheduled_diagnostics_table():
+    with closing(get_connection()) as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS scheduled_diagnostics (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL DEFAULT 0,
+                interval_minutes INTEGER NOT NULL DEFAULT 15,
+                profile TEXT NOT NULL DEFAULT 'quick',
+                next_run_at TEXT,
+                last_run_at TEXT,
+                last_status TEXT,
+                last_error TEXT
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO scheduled_diagnostics
+                (id, enabled, interval_minutes, profile)
+            VALUES (1, 0, 15, 'quick')
+            """
+        )
+        connection.commit()
+
+
+def read_scheduled_diagnostics():
+    ensure_scheduled_diagnostics_table()
+    with closing(get_connection()) as connection:
+        row = connection.execute(
+            "SELECT * FROM scheduled_diagnostics WHERE id = 1"
+        ).fetchone()
+    return dict(row)
+
+
+def scheduled_diagnostics_response():
+    row = read_scheduled_diagnostics()
+    return {
+        "enabled": bool(row["enabled"]),
+        "interval_minutes": row["interval_minutes"],
+        "profile": row["profile"],
+        "next_run_at": row["next_run_at"],
+        "last_run_at": row["last_run_at"],
+        "last_status": row["last_status"],
+        "last_error": row["last_error"],
+        "supported_intervals": sorted(SCHEDULED_INTERVALS),
+        "missed_run_policy": "Missed runs are skipped after restart.",
+    }
+
+
+def update_scheduled_diagnostics(**values):
+    ensure_scheduled_diagnostics_table()
+    with closing(get_connection()) as connection:
+        connection.execute(
+            """
+            UPDATE scheduled_diagnostics
+            SET enabled = ?,
+                interval_minutes = ?,
+                profile = ?,
+                next_run_at = ?,
+                last_error = NULL
+            WHERE id = 1
+            """,
+            (
+                int(values["enabled"]),
+                values["interval_minutes"],
+                values["profile"],
+                values["next_run_at"],
+            ),
+        )
+        connection.commit()
+
+
+def set_scheduled_run_state(
+    *, next_run_at, last_run_at=None, last_status=None, last_error=None
+):
+    with closing(get_connection()) as connection:
+        connection.execute(
+            """
+            UPDATE scheduled_diagnostics
+            SET next_run_at = ?,
+                last_run_at = COALESCE(?, last_run_at),
+                last_status = COALESCE(?, last_status),
+                last_error = ?
+            WHERE id = 1
+            """,
+            (next_run_at, last_run_at, last_status, last_error),
+        )
+        connection.commit()
+
+
+async def execute_scheduled_diagnostic():
+    async with _scheduled_run_lock:
+        settings = read_scheduled_diagnostics()
+        if not settings["enabled"]:
+            return
+
+        started_at = current_utc_timestamp()
+        next_run = (
+            datetime.now(timezone.utc)
+            + timedelta(minutes=settings["interval_minutes"])
+        ).isoformat()
+
+        try:
+            profile = get_profile(settings["profile"])
+            ping_result = await asyncio.wait_for(
+                measure_ping_async(profile.packet_count),
+                timeout=SCHEDULED_DIAGNOSTIC_TIMEOUT,
+            )
+            result = build_profile_result(profile, ping_result)
+
+            record = NetworkTest(
+                timestamp=result["measured_at"],
+                ping_ms=result.get("ping_ms"),
+                jitter_ms=result.get("jitter_ms"),
+                packet_loss=result.get("packet_loss"),
+                network_type="Unknown",
+            )
+
+            save_network_test(record, BackgroundTasks())
+            cleanup_expired_history()
+
+            set_scheduled_run_state(
+                next_run_at=next_run,
+                last_run_at=started_at,
+                last_status=result["result_status"],
+                last_error=None,
+            )
+            logger.info(
+                "Scheduled diagnostic completed: profile=%s status=%s",
+                profile.id,
+                result["result_status"],
+            )
+
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.exception("Scheduled diagnostic failed")
+            set_scheduled_run_state(
+                next_run_at=next_run,
+                last_run_at=started_at,
+                last_status="failed",
+                last_error=str(error)[:500],
+            )
+
+
+async def scheduled_diagnostics_loop():
+    ensure_scheduled_diagnostics_table()
+
+    # Do not replay missed runs after a server restart.
+    settings = read_scheduled_diagnostics()
+    if settings["enabled"]:
+        next_run = settings["next_run_at"]
+        now = datetime.now(timezone.utc)
+        try:
+            due = datetime.fromisoformat(next_run) if next_run else None
+            if due is None or due <= now:
+                due = now + timedelta(minutes=settings["interval_minutes"])
+                set_scheduled_run_state(next_run_at=due.isoformat())
+        except (TypeError, ValueError):
+            due = now + timedelta(minutes=settings["interval_minutes"])
+            set_scheduled_run_state(next_run_at=due.isoformat())
+
+    while True:
+        settings = read_scheduled_diagnostics()
+
+        if not settings["enabled"]:
+            await asyncio.sleep(2)
+            continue
+
+        try:
+            due = datetime.fromisoformat(settings["next_run_at"])
+            if due.tzinfo is None:
+                due = due.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            due = datetime.now(timezone.utc) + timedelta(
+                minutes=settings["interval_minutes"]
+            )
+            set_scheduled_run_state(next_run_at=due.isoformat())
+            continue
+
+        delay = (due - datetime.now(timezone.utc)).total_seconds()
+        if delay > 0:
+            await asyncio.sleep(min(delay, 2))
+            continue
+
+        await execute_scheduled_diagnostic()
+
+
+@app.on_event("startup")
+async def start_scheduled_diagnostics():
+    global _scheduled_task, _scheduled_stop
+
+    # Do not create or modify SQLite files during startup when the
+    # required history database is missing or unavailable.
+    if not check_database_ready():
+        return
+
+    ensure_scheduled_diagnostics_table()
+    if _scheduled_task is None or _scheduled_task.done():
+        _scheduled_stop = asyncio.Event()
+        _scheduled_task = asyncio.create_task(
+            scheduled_diagnostics_loop(),
+            name="scheduled-diagnostics",
+        )
+
+
+@app.on_event("shutdown")
+async def stop_scheduled_diagnostics():
+    global _scheduled_task, _scheduled_stop
+    if _scheduled_task is not None:
+        _scheduled_task.cancel()
+        try:
+            await _scheduled_task
+        except asyncio.CancelledError:
+            pass
+        _scheduled_task = None
+    _scheduled_stop = None
+
+
+@app.get("/api/scheduled-diagnostics")
+def get_scheduled_diagnostics():
+    return scheduled_diagnostics_response()
+
+
+@app.put("/api/scheduled-diagnostics")
+def put_scheduled_diagnostics(data: ScheduledDiagnosticRequest):
+    next_run = None
+    if data.enabled:
+        next_run = (
+            datetime.now(timezone.utc)
+            + timedelta(minutes=data.interval_minutes)
+        ).isoformat()
+
+    update_scheduled_diagnostics(
+        enabled=data.enabled,
+        interval_minutes=data.interval_minutes,
+        profile=data.profile,
+        next_run_at=next_run,
+    )
+    return scheduled_diagnostics_response()
+
+
 if __name__ == "__main__":
 
 
